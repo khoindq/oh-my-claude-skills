@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>{{PROJECT_NAME}} — Wireframes</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@400;600;700&family=Architects+Daughter&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
+<style>
+  html, body { margin: 0; padding: 0; background: #f0eee9; font-family: 'Architects Daughter', system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+</style>
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" src="design-canvas.jsx"></script>
+<script type="text/babel" src="tweaks-panel.jsx"></script>
+<script type="text/babel" src="wf-primitives.jsx"></script>
+<!-- SCREEN_SCRIPTS: insert <script type="text/babel" src="screens-*.jsx"></script> here -->
+<script type="text/babel">
+function App() {
+  return (
+    <DesignCanvas>
+      {/* SECTIONS: insert <DCSection> blocks here. New sections go at the TOP. */}
+
+      <DCPostIt top={20} left={40} rotate={-3}>
+        <b>{{PROJECT_NAME}}</b> — wireframes. Drag-reorder cards. Click to focus (← → keys to step).
+      </DCPostIt>
+      <DCPostIt top={140} left={40} rotate={2} width={200}>
+        <span style={{ color: '#7c5cff' }}>✦ Violet</span> = AI moments.
+      </DCPostIt>
+    </DesignCanvas>
+  );
+}
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
