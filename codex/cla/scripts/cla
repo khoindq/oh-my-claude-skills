@@ -1,0 +1,24 @@
+#!/bin/zsh
+set -eu
+
+typeset script_dir="${0:A:h}"
+if [[ "${1:-}" == "tmux" ]]; then
+  shift
+  exec "$script_dir/cla-tmux" "$@"
+fi
+
+typeset -a defaults
+typeset has_model=0
+typeset has_effort=0
+
+for argument in "$@"; do
+  case "$argument" in
+    --model|--model=*) has_model=1 ;;
+    --effort|--effort=*) has_effort=1 ;;
+  esac
+done
+
+(( has_model )) || defaults+=(--model opus)
+(( has_effort )) || defaults+=(--effort high)
+
+exec /bin/zsh -ic 'cla "$@"' cla "${defaults[@]}" "$@"

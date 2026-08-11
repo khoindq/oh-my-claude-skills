@@ -1,0 +1,6 @@
+interface:
+  display_name: "Claude tmux bridge"
+  short_description: "Control an interactive Claude agent through tmux"
+  default_prompt: "Use $cla to start an interactive Claude agent and send it context."
+policy:
+  allow_implicit_invocation: false
