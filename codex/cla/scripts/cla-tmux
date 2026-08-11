@@ -1,0 +1,230 @@
+#!/bin/zsh
+set -eu
+
+readonly DEFAULT_SESSION="cla"
+
+usage() {
+  cat <<'EOF'
+Usage: cla-tmux <command> [arguments]
+
+Commands:
+  start [session] [repository]  Start Claude Opus/high in a detached session
+  send [session] [--] [text]    Send text, or read exact text from stdin
+  send-file [session] <file>    Send the contents of a file
+  context [session] [on|off]    Show or change automatic repo context
+  capture [session] [lines]     Capture recent visible output (default: 200)
+  status [session]              Show session state and context setting
+  list                          List managed Claude sessions
+  attach [session]              Attach the current terminal
+  interrupt [session]           Send Ctrl-C without stopping the session
+  stop [session]                Stop only the named session
+EOF
+}
+
+die() {
+  print -u2 -- "cla-tmux: $*"
+  exit 1
+}
+
+need_tmux() {
+  command -v tmux >/dev/null 2>&1 || die "tmux is required"
+}
+
+validate_session() {
+  local pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]*$'
+  [[ "$1" =~ $pattern ]] || \
+    die "invalid session name '$1' (use letters, digits, dot, underscore, or hyphen)"
+}
+
+session_exists() {
+  tmux list-sessions -F '#{session_name}' 2>/dev/null | grep -Fxq -- "$1"
+}
+
+require_session() {
+  validate_session "$1"
+  session_exists "$1" || die "session '$1' does not exist"
+}
+
+session_option() {
+  tmux show-options -qv -t "$1" "$2"
+}
+
+repo_context() {
+  local session="$1"
+  local source_dir branch commit worktree_status
+  source_dir="$(session_option "$session" @cla_source_dir)"
+  [[ -n "$source_dir" && -d "$source_dir" ]] || return 0
+
+  branch="$(git -C "$source_dir" branch --show-current 2>/dev/null || true)"
+  commit="$(git -C "$source_dir" log -1 --oneline 2>/dev/null || true)"
+  worktree_status="$(git -C "$source_dir" status --short 2>/dev/null | sed -n '1,80p' || true)"
+
+  print -- "[Repository context from Codex bridge]"
+  print -- "Source: $source_dir"
+  print -- "Branch: ${branch:-detached}"
+  print -- "Latest commit: ${commit:-unavailable}"
+  if [[ -n "$worktree_status" ]]; then
+    print -- "Working tree (first 80 entries):"
+    print -- "$worktree_status"
+  else
+    print -- "Working tree: clean"
+  fi
+  print -- "[End repository context]"
+  print
+}
+
+paste_payload() {
+  local session="$1"
+  local payload="$2"
+  local temp_file buffer_name
+  temp_file="$(mktemp "${TMPDIR:-/tmp}/cla-tmux.XXXXXX")"
+  buffer_name="cla-${session}-$$"
+  trap 'rm -f -- "$temp_file"; tmux delete-buffer -b "$buffer_name" 2>/dev/null || true' EXIT INT TERM HUP
+  print -rn -- "$payload" >"$temp_file"
+  tmux load-buffer -b "$buffer_name" "$temp_file"
+  tmux paste-buffer -d -b "$buffer_name" -t "$session"
+  tmux send-keys -t "$session" Enter
+  rm -f -- "$temp_file"
+  trap - EXIT INT TERM HUP
+}
+
+command_start() {
+  local session="${1:-$DEFAULT_SESSION}"
+  local source_dir="${2:-$PWD}"
+  validate_session "$session"
+  [[ -d "$source_dir" ]] || die "repository does not exist: $source_dir"
+  source_dir="${source_dir:A}"
+  git -C "$source_dir" rev-parse --verify HEAD >/dev/null 2>&1 || \
+    die "repository must have a commit because cla() enables --worktree"
+  session_exists "$session" && die "session '$session' already exists"
+
+  tmux new-session -d -x 120 -y 40 -s "$session" -c "$source_dir" \
+    "/bin/zsh -ic 'cla --model opus --effort high'"
+  tmux set-option -q -t "$session" @cla_bridge 1
+  tmux set-option -q -t "$session" @cla_context on
+  tmux set-option -q -t "$session" @cla_source_dir "$source_dir"
+
+  local attempt output ready=0
+  for attempt in {1..300}; do
+    session_exists "$session" || die "Claude exited while starting; run capture if the session remains"
+    output="$(tmux capture-pane -p -t "$session" -S -30 2>/dev/null)"
+    if grep -q 'bypass permissions on' <<<"$output"; then
+      ready=1
+      break
+    fi
+    sleep 0.1
+  done
+  (( ready )) || die "timed out waiting for the Claude prompt"
+  print -- "started session=$session context=on source=$source_dir"
+}
+
+command_context() {
+  local session="${1:-$DEFAULT_SESSION}"
+  local mode="${2:-}"
+  require_session "$session"
+  if [[ -z "$mode" ]]; then
+    print -- "$(session_option "$session" @cla_context)"
+    return
+  fi
+  [[ "$mode" == on || "$mode" == off ]] || die "context must be on or off"
+  tmux set-option -q -t "$session" @cla_context "$mode"
+  print -- "context=$mode session=$session"
+}
+
+command_send() {
+  local session="${1:-$DEFAULT_SESSION}"
+  shift $(( $# > 0 ? 1 : 0 ))
+  require_session "$session"
+  [[ "${1:-}" == "--" ]] && shift
+
+  local message payload mode
+  if (( $# > 0 )); then
+    message="${(j: :)@}"
+  elif [[ ! -t 0 ]]; then
+    message="$(<&0)"
+  else
+    die "provide text or pipe it on stdin"
+  fi
+  [[ -n "$message" ]] || die "message is empty"
+
+  mode="$(session_option "$session" @cla_context)"
+  if [[ "$mode" == on ]]; then
+    payload="$(repo_context "$session")"$'\n\n'"$message"
+  else
+    payload="$message"
+  fi
+  paste_payload "$session" "$payload"
+  print -- "sent session=$session context=${mode:-off} bytes=${#payload}"
+}
+
+command_send_file() {
+  local session="${1:-$DEFAULT_SESSION}"
+  local file="${2:-}"
+  require_session "$session"
+  [[ -n "$file" && -f "$file" ]] || die "send-file requires a readable file"
+  command_send "$session" <"$file"
+}
+
+command_capture() {
+  local session="${1:-$DEFAULT_SESSION}"
+  local lines="${2:-200}"
+  require_session "$session"
+  [[ "$lines" == <1-> ]] || die "lines must be a positive integer"
+  tmux capture-pane -p -J -t "$session" -S "-$lines"
+}
+
+command_status() {
+  local session="${1:-$DEFAULT_SESSION}"
+  require_session "$session"
+  local context source_dir pane_dead
+  context="$(session_option "$session" @cla_context)"
+  source_dir="$(session_option "$session" @cla_source_dir)"
+  pane_dead="$(tmux display-message -p -t "$session" '#{pane_dead}')"
+  print -- "session=$session alive=$(( 1 - pane_dead )) context=${context:-off} source=$source_dir"
+}
+
+command_list() {
+  tmux list-sessions -F '#{session_name}' 2>/dev/null | while IFS= read -r session; do
+    [[ "$(session_option "$session" @cla_bridge)" == 1 ]] || continue
+    command_status "$session"
+  done
+}
+
+command_attach() {
+  local session="${1:-$DEFAULT_SESSION}"
+  require_session "$session"
+  exec tmux attach-session -t "$session"
+}
+
+command_interrupt() {
+  local session="${1:-$DEFAULT_SESSION}"
+  require_session "$session"
+  tmux send-keys -t "$session" C-c
+  print -- "interrupted session=$session"
+}
+
+command_stop() {
+  local session="${1:-$DEFAULT_SESSION}"
+  require_session "$session"
+  tmux send-keys -t "$session" C-c 2>/dev/null || true
+  tmux kill-session -t "$session"
+  print -- "stopped session=$session"
+}
+
+need_tmux
+command="${1:-help}"
+(( $# > 0 )) && shift
+case "$command" in
+  start) command_start "$@" ;;
+  send) command_send "$@" ;;
+  send-file) command_send_file "$@" ;;
+  context) command_context "$@" ;;
+  capture) command_capture "$@" ;;
+  status) command_status "$@" ;;
+  list) command_list ;;
+  attach) command_attach "$@" ;;
+  interrupt) command_interrupt "$@" ;;
+  stop) command_stop "$@" ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; die "unknown command '$command'" ;;
+esac
